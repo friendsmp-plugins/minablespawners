@@ -3,7 +3,7 @@ plugins {
 }
 
 group = 'com.centers25'
-version = '1.0.1'
+version = '2.1.0'
 
 repositories {
     maven { url = 'https://repo.papermc.io/repository/maven-public/' }

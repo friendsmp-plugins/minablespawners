@@ -1,7 +1,12 @@
 package com.centers25.minablespawners;
 
+import com.centers25.core.backup.PluginBackups;
 import com.centers25.core.logging.PluginLogger;
 import com.centers25.core.logging.PluginLogs;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
@@ -15,17 +20,60 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.spawner.TrialSpawnerConfiguration;
 import org.jetbrains.annotations.NotNull;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.stream.Stream;
+
 public final class TrialMinerPlugin extends JavaPlugin {
+    private static final int MAX_GIVEN = 36 * 64;
+
     private PluginLogger log;
+    private SpawnerBackups backups;
+    private SpawnerMining mining;
+    private TrialSpawnerListener listener;
 
     @Override
     public void onEnable() {
         log = PluginLogs.get(this);
         saveDefaultConfig();
-        TrialSpawnerListener listener = new TrialSpawnerListener(this);
+        TrialMobs mobs;
+        try {
+            backups = new SpawnerBackups(this);
+            mobs = new TrialMobs(this, backups);
+        } catch (IOException error) {
+            throw new UncheckedIOException("Could not open the spawner backup folder", error);
+        }
+        backups.prune(getConfig().getInt("backup-retention-days", 90));
+        PluginBackups.get(this).register(this);
+        mining = new SpawnerMining(this);
+        listener = new TrialSpawnerListener(this, backups, mining, mobs);
+        getServer().getPluginManager().registerEvents(mining, this);
         getServer().getPluginManager().registerEvents(listener, this);
-        getServer().getScheduler().runTask(this, listener::migrateLoadedItems);
-        log.info("Mineable Spawners enabled. Trial spawner state will be preserved.");
+        getServer().getPluginManager().registerEvents(mobs, this);
+        if (!TrialProgress.available()) {
+            log.warn("This server version hides trial progress, so running trials cannot be mined.");
+        }
+        getServer().getScheduler().runTask(this, listener::scanLoaded);
+        log.info("Mineable Spawners enabled with " + backups.size() + " spawner backup(s).");
+    }
+
+    @Override
+    public void onDisable() {
+        if (backups == null) {
+            return;
+        }
+        mining.stopAll();
+        listener.finishPlacements();
+        backups.close();
+        try {
+            PluginBackups.get(this).unregister(this);
+        } catch (IllegalStateException ignored) {
+        }
     }
 
     @Override
@@ -38,8 +86,10 @@ public final class TrialMinerPlugin extends JavaPlugin {
             if (sender.hasPermission("mineablespawners.admin")) {
                 sender.sendMessage("§5[Mineable Spawners] §fCommands");
                 sender.sendMessage("§8• §d/mineablespawners reload §7— Reload configuration");
-                sender.sendMessage("§8• §d/mineablespawners give §7— Receive a trial spawner");
+                sender.sendMessage("§8• §d/mineablespawners give <player> <type> [amount] [ominous] §7— Give trial spawners");
                 sender.sendMessage("§8• §d/mineablespawners debug §7— View targeted spawner data");
+                sender.sendMessage("§8• §d/mineablespawners backups [player|mob] §7— List recent spawner backups");
+                sender.sendMessage("§8• §d/mineablespawners restore <id> [player] §7— Recreate a spawner item");
             } else {
                 sender.sendMessage("§5[Mineable Spawners] §7Mine trial spawners with Silk Touch.");
             }
@@ -61,11 +111,11 @@ public final class TrialMinerPlugin extends JavaPlugin {
                     sender.sendMessage("§5[Mineable Spawners] §7Administrator permission is required.");
                     return true;
                 }
-                if (!(sender instanceof Player player)) {
-                    sender.sendMessage("§5[Mineable Spawners] §7This command can only be used by a player.");
+                if (args.length > 1 || !(sender instanceof Player player)) {
+                    giveType(sender, args);
                     return true;
                 }
-                player.getInventory().addItem(new ItemStack(Material.TRIAL_SPAWNER));
+                give(player, new ItemStack(Material.TRIAL_SPAWNER));
                 player.sendMessage("§5[Mineable Spawners] §dTrial spawner added to your inventory.");
                 return true;
             }
@@ -77,11 +127,163 @@ public final class TrialMinerPlugin extends JavaPlugin {
                 dumpSpawner(sender, args);
                 return true;
             }
+            case "backups", "restore" -> {
+                if (!sender.hasPermission("mineablespawners.admin")) {
+                    sender.sendMessage("§5[Mineable Spawners] §7Administrator permission is required.");
+                    return true;
+                }
+                if (args[0].equalsIgnoreCase("backups")) {
+                    listBackups(sender, args.length > 1 ? args[1] : null);
+                } else {
+                    restoreBackup(sender, args);
+                }
+                return true;
+            }
             default -> {
                 sender.sendMessage("§5[Mineable Spawners] §7Unknown command. Use /mineablespawners for help.");
                 return true;
             }
         }
+    }
+
+    @Override
+    public List<String> onTabComplete(@NotNull CommandSender sender, @NotNull Command command,
+                                      @NotNull String label, @NotNull String[] args) {
+        if (!sender.hasPermission("mineablespawners.admin")) {
+            return List.of();
+        }
+        if (args.length == 1) {
+            return Stream.of("reload", "give", "debug", "backups", "restore")
+                    .filter(name -> name.startsWith(args[0].toLowerCase())).toList();
+        }
+        if (args[0].equalsIgnoreCase("give") && args.length > 2) {
+            Stream<String> options = switch (args.length) {
+                case 3 -> Stream.of(SpawnerType.values()).map(SpawnerType::id);
+                case 4 -> Stream.of("1", "16", "64", "ominous");
+                case 5 -> args[3].equalsIgnoreCase("ominous") ? Stream.empty() : Stream.of("ominous");
+                default -> Stream.empty();
+            };
+            return options.filter(name -> name.startsWith(args[args.length - 1].toLowerCase())).toList();
+        }
+        boolean player = args.length == 2 && args[0].equalsIgnoreCase("give")
+                || args.length == 2 && args[0].equalsIgnoreCase("backups")
+                || args.length == 3 && args[0].equalsIgnoreCase("restore");
+        return player ? null : List.of();
+    }
+
+    private void listBackups(CommandSender sender, String filter) {
+        getServer().getScheduler().runTaskAsynchronously(this, () -> {
+            List<Component> lines = new ArrayList<>();
+            for (SpawnerBackups.Backup backup : backups.newest(filter, 10)) {
+                String placement = backups.placement(backup.id());
+                lines.add(Component.text("• ", NamedTextColor.DARK_GRAY)
+                        .append(Component.text(backup.mob() + (backup.ominous() ? " (ominous) " : " "), NamedTextColor.WHITE))
+                        .append(Component.text(backup.id().toString(), NamedTextColor.LIGHT_PURPLE)
+                                .clickEvent(ClickEvent.suggestCommand("/mineablespawners restore " + backup.id())))
+                        .append(Component.text(" " + Instant.ofEpochMilli(backup.time()).truncatedTo(ChronoUnit.SECONDS)
+                                + ", " + backup.origin()
+                                + (placement == null ? ", not placed" : ", " + placement), NamedTextColor.GRAY)));
+            }
+            getServer().getScheduler().runTask(this, () -> {
+                sender.sendMessage("§5[Mineable Spawners] §f" + backups.size() + " backup(s) stored"
+                        + (lines.isEmpty() ? ", none matching." : ", newest first:"));
+                lines.forEach(sender::sendMessage);
+            });
+        });
+    }
+
+    private void restoreBackup(CommandSender sender, String[] args) {
+        Player target = args.length > 2 ? getServer().getPlayerExact(args[2]) : sender instanceof Player player ? player : null;
+        if (args.length < 2 || target == null) {
+            sender.sendMessage("§5[Mineable Spawners] §7Usage: /mineablespawners restore <id> [online player]");
+            return;
+        }
+        SpawnerBackups.Backup backup;
+        try {
+            backup = backups.load(UUID.fromString(args[1]));
+        } catch (IllegalArgumentException error) {
+            backup = null;
+        }
+        if (backup == null) {
+            sender.sendMessage("§5[Mineable Spawners] §7No readable backup has that id.");
+            return;
+        }
+        give(target, backup.stack());
+        backups.markUnplaced(backup.id());
+        log.info(sender.getName() + " restored trial spawner " + backup.id() + " to " + target.getName() + ".");
+        sender.sendMessage("§5[Mineable Spawners] §dSpawner restored to " + target.getName()
+                + ". §7If the original still exists, there are now two.");
+    }
+
+    private void giveType(CommandSender sender, String[] args) {
+        SpawnerType type = args.length > 2 ? SpawnerType.find(args[2]) : null;
+        boolean ominous = args.length > 3 && args[args.length - 1].equalsIgnoreCase("ominous");
+        int options = args.length - (ominous ? 1 : 0);
+        int amount = 1;
+        if (options == 4) {
+            try {
+                amount = Integer.parseInt(args[3]);
+            } catch (NumberFormatException error) {
+                amount = 0;
+            }
+        }
+        if (type == null || options > 4 || amount < 1 || amount > MAX_GIVEN) {
+            sender.sendMessage("§5[Mineable Spawners] §7Usage: /mineablespawners give <player> <type> [1-" + MAX_GIVEN
+                    + "] [ominous]");
+            sender.sendMessage("§7Types: §f" + String.join(", ", Stream.of(SpawnerType.values()).map(SpawnerType::id).toList()));
+            return;
+        }
+        List<Player> targets = players(sender, args[1]);
+        if (targets.isEmpty()) {
+            sender.sendMessage("§5[Mineable Spawners] §7No online player matches " + args[1] + ".");
+            return;
+        }
+        ItemStack item;
+        try {
+            item = type.create(ominous);
+        } catch (RuntimeException error) {
+            log.error("Could not create a " + type.id() + " trial spawner.", error);
+            sender.sendMessage("§5[Mineable Spawners] §7That spawner could not be created. See the console.");
+            return;
+        }
+        SpawnerItems.Spawner spawner = SpawnerItems.read(item);
+        backups.saveLater(SpawnerBackups.of(spawner.id(), item, spawner, "given by command"));
+        String given = amount + "x " + (ominous ? "Ominous " : "") + type.displayName();
+        for (Player target : targets) {
+            give(target, item.asQuantity(amount));
+            log.info(sender.getName() + " gave " + given + " to " + target.getName() + ".");
+            if (target != sender) {
+                target.sendMessage("§5[Mineable Spawners] §dYou received " + given + ".");
+            }
+        }
+        sender.sendMessage("§5[Mineable Spawners] §dGave " + given + " to "
+                + (targets.size() == 1 ? targets.getFirst().getName() : targets.size() + " players") + ".");
+    }
+
+    private List<Player> players(CommandSender sender, String target) {
+        Player exact = getServer().getPlayerExact(target);
+        if (exact != null) {
+            return List.of(exact);
+        }
+        try {
+            return getServer().selectEntities(sender, target).stream()
+                    .filter(Player.class::isInstance).map(Player.class::cast).toList();
+        } catch (IllegalArgumentException error) {
+            return List.of();
+        }
+    }
+
+    private void give(Player player, ItemStack item) {
+        for (ItemStack rest : player.getInventory().addItem(item).values()) {
+            for (int left = rest.getAmount(); left > 0; left -= rest.getMaxStackSize()) {
+                player.getWorld().dropItem(player.getLocation(), rest.asQuantity(Math.min(left, rest.getMaxStackSize())));
+            }
+        }
+    }
+
+    static String describe(Location location) {
+        return location.getWorld().getName() + " " + location.getBlockX() + ","
+                + location.getBlockY() + "," + location.getBlockZ();
     }
 
     private void dumpSpawner(CommandSender sender, String[] args) {

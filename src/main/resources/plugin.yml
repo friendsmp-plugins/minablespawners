@@ -2,13 +2,13 @@ name: minablespawners
 version: '${version}'
 main: com.centers25.minablespawners.TrialMinerPlugin
 api-version: '26.3'
-description: Mine safe trial spawners while preserving configuration, cooldown, and ominous state.
+description: Mine trial spawners while preserving trial progress, configuration, cooldown, and ominous state.
 author: centers25
 depend: [plugincore]
 commands:
   mineablespawners:
     description: Manage mineable trial spawners.
-    usage: /mineablespawners <reload|give|debug>
+    usage: /mineablespawners <reload|give|debug|backups|restore>
 permissions:
   mineablespawners.mine:
     description: Allows mining trial spawners and receiving the state-preserving drop.

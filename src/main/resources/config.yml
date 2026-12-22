@@ -3,3 +3,5 @@ require-permission: true
 preserve-ominous: true
 drop-in-creative: true
 break-effect: true
+backup-retention-days: 90
+mine-active: true

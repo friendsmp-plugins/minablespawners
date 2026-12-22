@@ -1,23 +1,19 @@
 package com.centers25.minablespawners;
 
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-
-import org.bukkit.Particle;
-import org.bukkit.GameMode;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Chunk;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
-import org.bukkit.NamespacedKey;
+import org.bukkit.Particle;
+import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.Chest;
+import org.bukkit.block.Container;
 import org.bukkit.block.TrialSpawner;
-import org.bukkit.block.data.BlockData;
-import org.bukkit.enchantments.Enchantment;
-import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
@@ -25,602 +21,393 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockBreakEvent;
-import org.bukkit.event.block.BlockDamageEvent;
-import org.bukkit.event.block.BlockDamageAbortEvent;
-import org.bukkit.scheduler.BukkitRunnable;
-import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BlockStateMeta;
-import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.persistence.PersistentDataType;
-import org.bukkit.spawner.TrialSpawnerConfiguration;
+import org.bukkit.inventory.meta.BundleMeta;
+import org.bukkit.loot.Lootable;
 
-import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
-import net.kyori.adventure.text.format.TextDecoration;
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
-public final class TrialSpawnerListener implements Listener {
+final class TrialSpawnerListener implements Listener {
+    private record Mined(UUID id, ItemStack item) {
+    }
 
-    private static final long RESTORE_DELAY_TICKS = 2L;
-    private static final int DEFAULT_COOLDOWN_TICKS = 36000;
-    private static final int ITEM_FORMAT_VERSION = 3;
+    private record Placement(Player player, ItemStack item, SpawnerItems.Spawner spawner) {
+    }
 
     private final TrialMinerPlugin plugin;
-    private final NamespacedKey idKey;
-    private final NamespacedKey cooldownRemainingKey;
-    private final NamespacedKey cooldownLengthKey;
-    private final NamespacedKey itemVersionKey;
-    private final NamespacedKey ominousKey;
+    private final SpawnerBackups backups;
+    private final SpawnerMining mining;
+    private final TrialMobs mobs;
+    private final Map<BlockBreakEvent, Mined> breaking = new HashMap<>();
+    private final Map<Location, Placement> placing = new HashMap<>();
 
-    private record MiningSession(BukkitTask task, Location location) {}
-
-    private final Map<UUID, MiningSession> miningTasks = new ConcurrentHashMap<>();
-
-    private final Map<UUID, TrialSpawner> stateCache = new ConcurrentHashMap<>();
-
-    public TrialSpawnerListener(TrialMinerPlugin plugin) {
+    TrialSpawnerListener(TrialMinerPlugin plugin, SpawnerBackups backups, SpawnerMining mining,
+                         TrialMobs mobs) {
         this.plugin = plugin;
-        this.idKey = new NamespacedKey(plugin, "spawner_state_id");
-        this.cooldownRemainingKey = new NamespacedKey(plugin, "spawner_cooldown_remaining");
-        this.cooldownLengthKey = new NamespacedKey(plugin, "spawner_cooldown_length");
-        this.itemVersionKey = new NamespacedKey(plugin, "item_format_version");
-        this.ominousKey = new NamespacedKey(plugin, "spawner_ominous");
-    }
-
-    void migrateLoadedItems() {
-        int updated = 0;
-        for (Player player : plugin.getServer().getOnlinePlayers()) {
-            updated += migrateInventory(player.getInventory());
-            updated += migrateInventory(player.getEnderChest());
-        }
-        for (World world : plugin.getServer().getWorlds()) {
-            for (Chunk chunk : world.getLoadedChunks()) {
-                updated += migrateChunk(chunk);
-            }
-        }
-        if (updated > 0) {
-            plugin.log().info("Updated " + updated + " legacy mined spawner item(s).");
-        }
-    }
-
-    @EventHandler
-    public void onPlayerJoin(PlayerJoinEvent event) {
-        migrateInventory(event.getPlayer().getInventory());
-        migrateInventory(event.getPlayer().getEnderChest());
-    }
-
-    @EventHandler
-    public void onInventoryOpen(InventoryOpenEvent event) {
-        migrateInventory(event.getInventory());
-    }
-
-    @EventHandler
-    public void onChunkLoad(ChunkLoadEvent event) {
-        migrateChunk(event.getChunk());
-    }
-
-    @EventHandler
-    public void onEntitiesLoad(EntitiesLoadEvent event) {
-        for (Entity entity : event.getEntities()) {
-            migrateEntity(entity);
-        }
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onItemSpawn(ItemSpawnEvent event) {
-        migrateEntity(event.getEntity());
-    }
-
-    @EventHandler(ignoreCancelled = true)
-    public void onItemPickup(EntityPickupItemEvent event) {
-        migrateEntity(event.getItem());
+        this.backups = backups;
+        this.mining = mining;
+        this.mobs = mobs;
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void onDamage(BlockDamageEvent event) {
-        Block block = event.getBlock();
-        Player player = event.getPlayer();
-        if (block.getType() != Material.TRIAL_SPAWNER) {
-            return;
-        }
-        stopMining(player);
-        if (!mayMine(player)) {
-            event.setCancelled(true);
-            return;
-        }
-        if (!isSafeToMine(block)) {
-            event.setCancelled(true);
-            player.sendMessage(Component.text("This spawner cannot be mined while its trial is active.", NamedTextColor.GRAY));
-            return;
-        }
-        if (player.getGameMode() != GameMode.SURVIVAL) {
-            return;
-        }
-        ItemStack startingTool = player.getInventory().getItemInMainHand().clone();
-        BlockData obsidian = Material.OBSIDIAN.createBlockData();
-        Location miningLocation = block.getLocation();
-        BukkitTask task = new BukkitRunnable() {
-            private float progress;
-            private int lastStage = -1;
-
-            @Override
-            public void run() {
-                if (!player.isOnline() || player.getGameMode() != GameMode.SURVIVAL
-                        || block.getType() != Material.TRIAL_SPAWNER
-                        || !block.equals(player.getTargetBlockExact(6))
-                        || !startingTool.equals(player.getInventory().getItemInMainHand())
-                        || !mayMine(player) || !isSafeToMine(block)) {
-                    stopMining(player);
-                    return;
-                }
-                BlockData trial = block.getBlockData();
-                float trialDivisor = !trial.requiresCorrectToolForDrops() || trial.isPreferredTool(startingTool) ? 30f : 100f;
-                float obsidianDivisor = obsidian.isPreferredTool(startingTool) ? 30f : 100f;
-                progress += block.getBreakSpeed(player)
-                        * obsidian.getDestroySpeed(startingTool, true) / trial.getDestroySpeed(startingTool, true)
-                        * trialDivisor / obsidianDivisor;
-                int stage = Math.min(9, (int) (progress * 10f));
-                if (stage != lastStage && progress < 1f) {
-                    player.sendBlockDamage(miningLocation, Math.min(1f, (stage + 0.5f) / 9f), -player.getEntityId());
-                    lastStage = stage;
-                }
-                if (progress >= 1f) {
-                    stopMining(player);
-                    player.breakBlock(block);
-                }
-            }
-        }.runTaskTimer(plugin, 1L, 1L);
-        miningTasks.put(player.getUniqueId(), new MiningSession(task, miningLocation));
-    }
-
-    @EventHandler
-    public void onDamageAbort(BlockDamageAbortEvent event) {
-        MiningSession session = miningTasks.get(event.getPlayer().getUniqueId());
-        if (session != null && session.location().equals(event.getBlock().getLocation())) {
-            stopMining(event.getPlayer());
-        }
-    }
-
-    @EventHandler
-    public void onQuit(PlayerQuitEvent event) {
-        stopMining(event.getPlayer());
-    }
-
-    private void stopMining(Player player) {
-        MiningSession session = miningTasks.remove(player.getUniqueId());
-        if (session != null) {
-            session.task().cancel();
-            player.sendBlockDamage(session.location(), 0f, -player.getEntityId());
-        }
-    }
-
-    @EventHandler(priority = EventPriority.NORMAL, ignoreCancelled = true)
     public void onBreak(BlockBreakEvent event) {
         Block block = event.getBlock();
         if (block.getType() != Material.TRIAL_SPAWNER) {
             return;
         }
-
         Player player = event.getPlayer();
-        if (player.getGameMode() == GameMode.SURVIVAL && miningTasks.containsKey(player.getUniqueId())) {
+        if (player.getGameMode() == GameMode.SURVIVAL && mining.isMining(player)
+                || placing.containsKey(block.getLocation())) {
             event.setCancelled(true);
             return;
         }
-        stopMining(player);
-        if (!mayMine(player)) {
+        mining.stop(player);
+        if (!mining.mayMine(player)) {
             event.setCancelled(true);
             return;
         }
-
-        if (!isSafeToMine(block)) {
-            plugin.log().debug("Blocked unsafe trial spawner mining at " + location(block.getLocation())
-                    + " for player " + player.getUniqueId() + ".");
+        if (!mining.isMineable(block)) {
             event.setCancelled(true);
-            player.sendMessage(Component.text("[Mineable Spawners] ", NamedTextColor.DARK_PURPLE)
-                    .append(Component.text("This spawner cannot be mined while its trial is active.", NamedTextColor.GRAY)));
+            SpawnerMining.sendRefusal(player, block);
             return;
         }
+        try {
+            breaking.put(event, prepare(block, player));
+            event.setDropItems(false);
+            event.setExpToDrop(0);
+        } catch (IOException | RuntimeException error) {
+            event.setCancelled(true);
+            plugin.log().error("Refused to mine the trial spawner at " + TrialMinerPlugin.describe(block.getLocation())
+                    + " because it could not be saved safely.", error);
+            tell(player, "This spawner could not be saved safely, so it was left in place. Please tell an administrator.");
+        }
+    }
 
-        BlockState state = block.getState();
-        if (!(state instanceof TrialSpawner spawnerState)) {
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onBreakDecided(BlockBreakEvent event) {
+        Mined mined = breaking.remove(event);
+        if (mined == null) {
             return;
         }
-
-        event.setDropItems(false);
-        event.setExpToDrop(0);
-
+        if (event.isCancelled()) {
+            backups.discard(mined.id());
+            mobs.forget(mined.id());
+            return;
+        }
+        Block block = event.getBlock();
+        Player player = event.getPlayer();
         World world = block.getWorld();
-
-        long now = world.getGameTime();
-        long cooldownEnd = 0L;
-        try {
-            cooldownEnd = spawnerState.getCooldownEnd();
-        } catch (Throwable ignored) {
-        }
-        long cooldownRemaining = Math.max(0L, cooldownEnd - now);
-
-        int cooldownLength = DEFAULT_COOLDOWN_TICKS;
-        try {
-            int len = spawnerState.getCooldownLength();
-            if (len > 0) {
-                cooldownLength = len;
-            }
-        } catch (Throwable ignored) {
-        }
-
-        UUID id = UUID.randomUUID();
-        plugin.log().debug("Mining trial spawner " + id + " at " + location(block.getLocation())
-                + " for player " + player.getUniqueId() + "; cooldown remaining=" + cooldownRemaining + ".");
-        stateCache.put(id, spawnerState);
-
-        ItemStack drop = buildSpawnerItem(spawnerState, id, cooldownRemaining, cooldownLength);
-
-        Location center = block.getLocation().add(0.5, 0.5, 0.5);
-
+        Location center = block.getLocation().toCenterLocation();
         if (plugin.getConfig().getBoolean("break-effect", true)) {
             world.spawnParticle(Particle.BLOCK, center, 30, 0.3, 0.3, 0.3, block.getBlockData());
             world.playSound(center, block.getBlockData().getSoundGroup().getBreakSound(), 1f, 1f);
         }
-
-        boolean creative = player.getGameMode() == GameMode.CREATIVE;
-        if (!creative || plugin.getConfig().getBoolean("drop-in-creative", true)) {
-            world.dropItemNaturally(center, drop);
+        if (player.getGameMode() != GameMode.CREATIVE || plugin.getConfig().getBoolean("drop-in-creative", true)) {
+            Item drop = world.dropItemNaturally(center, mined.item());
+            if (!drop.isValid() && !player.getInventory().addItem(mined.item()).isEmpty()) {
+                plugin.log().warn("The drop of trial spawner " + mined.id() + " was blocked. Restore it with "
+                        + "/mineablespawners restore " + mined.id() + " " + player.getName() + ".");
+            }
         }
+        plugin.log().debug("Mined trial spawner " + mined.id() + " at "
+                + TrialMinerPlugin.describe(block.getLocation()) + " for " + player.getName() + ".");
     }
 
-    @EventHandler(priority = EventPriority.NORMAL, ignoreCancelled = true)
+    private Mined prepare(Block block, Player player) throws IOException {
+        if (!(block.getState() instanceof TrialSpawner state)
+                || !(block.getBlockData() instanceof org.bukkit.block.data.type.TrialSpawner data)) {
+            throw new IllegalStateException("The block has no trial spawner data");
+        }
+        UUID id = UUID.randomUUID();
+        long remaining = Math.max(0L, state.getCooldownEnd() - block.getWorld().getGameTime());
+        int length = state.getCooldownLength() > 0 ? state.getCooldownLength() : SpawnerItems.DEFAULT_COOLDOWN_TICKS;
+        ItemStack item = SpawnerItems.create(state, data.getTrialSpawnerState(), id, remaining, length);
+        SpawnerItems.Spawner spawner = SpawnerItems.read(item);
+        SpawnerBackups.Backup backup = SpawnerBackups.of(id, item, spawner,
+                SpawnerBackups.origin(player, block.getLocation()));
+
+        SpawnerItems.Spawner reloaded = SpawnerItems.read(backup.stack());
+        if (reloaded == null || !id.equals(reloaded.id()) || reloaded.cooldownRemaining() != remaining
+                || reloaded.phase() != data.getTrialSpawnerState()
+                || reloaded.ominous() != state.isOminous()
+                || !SpawnerItems.sameSpawner(spawner.state(), reloaded.state())
+                || !SpawnerItems.mobName(state, state.isOminous()).equals(backup.mob())) {
+            throw new IllegalStateException("The spawner item does not match the block");
+        }
+        backups.saveNow(backup);
+        if (TrialProgress.available()) {
+            mobs.detach(id, TrialProgress.of(state).mobs());
+        }
+        return new Mined(id, item);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlace(BlockPlaceEvent event) {
-        Block block = event.getBlockPlaced();
-        if (block.getType() != Material.TRIAL_SPAWNER) {
+        if (event.getBlockPlaced().getType() != Material.TRIAL_SPAWNER || !SpawnerItems.isManaged(event.getItemInHand())) {
             return;
         }
+        SpawnerItems.Spawner spawner = resolve(event.getItemInHand());
+        if (spawner.damaged()) {
+            event.setCancelled(true);
+            plugin.log().warn("Blocked " + event.getPlayer().getName() + " from placing trial spawner " + spawner.id()
+                    + ": its data is missing and there is no backup.");
+            tell(event.getPlayer(), "This spawner's data is damaged. Keep the item and tell an administrator.");
+        }
+    }
 
-        ItemStack item = event.getItemInHand();
-        migrateItem(item);
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null) {
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onPlaced(BlockPlaceEvent event) {
+        if (event.getBlockPlaced().getType() != Material.TRIAL_SPAWNER || !SpawnerItems.isManaged(event.getItemInHand())) {
             return;
         }
+        ItemStack item = event.getItemInHand().asQuantity(1);
+        backUp(item);
+        Location location = event.getBlockPlaced().getLocation();
+        placing.put(location, new Placement(event.getPlayer(), item, resolve(item)));
+        plugin.getServer().getScheduler().runTask(plugin, () -> finishPlacement(location));
+    }
 
-        var pdc = meta.getPersistentDataContainer();
-        String idStr = pdc.get(idKey, PersistentDataType.STRING);
-        Long remaining = pdc.get(cooldownRemainingKey, PersistentDataType.LONG);
+    void finishPlacements() {
+        List.copyOf(placing.keySet()).forEach(this::finishPlacement);
+    }
 
-        if (idStr == null && remaining == null) {
+    private void finishPlacement(Location location) {
+        Placement placement = placing.remove(location);
+        if (placement == null || location.getBlock().getType() != Material.TRIAL_SPAWNER) {
             return;
         }
+        Player player = placement.player();
+        SpawnerItems.Spawner spawner = placement.spawner();
+        try {
+            restore(location.getBlock(), spawner);
+            backups.markPlaced(spawner.id(), player.getName() + " placed at " + TrialMinerPlugin.describe(location));
+            plugin.log().debug("Placed trial spawner " + spawner.id() + " at " + TrialMinerPlugin.describe(location) + ".");
+        } catch (RuntimeException error) {
+            plugin.log().error("Could not restore trial spawner " + spawner.id() + " at "
+                    + TrialMinerPlugin.describe(location) + "; returning the item.", error);
+            location.getBlock().setType(Material.AIR);
+            if (player.getGameMode() != GameMode.CREATIVE) {
+                location.getWorld().dropItem(location.toCenterLocation(), placement.item());
+            }
+            tell(player, "This spawner could not be restored, so the item was returned. Please tell an administrator.");
+        }
+    }
 
-        TrialSpawner source = null;
-        if (idStr != null) {
+    private void restore(Block block, SpawnerItems.Spawner spawner) {
+        boolean ominous = spawner.ominous() && plugin.getConfig().getBoolean("preserve-ominous", true);
+        long remaining = spawner.cooldownRemaining();
+        var data = (org.bukkit.block.data.type.TrialSpawner) block.getBlockData();
+        data.setOminous(ominous);
+        data.setTrialSpawnerState(spawner.phase() != null ? spawner.phase() : remaining > 0
+                ? org.bukkit.block.data.type.TrialSpawner.State.COOLDOWN
+                : org.bukkit.block.data.type.TrialSpawner.State.INACTIVE);
+
+        TrialSpawner state = (TrialSpawner) (spawner.state() == null ? block.getState()
+                : spawner.state().copy(block.getLocation()));
+        state.setBlockData(data);
+        state.setOminous(ominous);
+        state.setCooldownLength(spawner.cooldownLength());
+        state.setCooldownEnd(remaining > 0 ? block.getWorld().getGameTime() + remaining : 0L);
+        state.setNextSpawnAttempt(0L);
+
+        TrialMobs.Plan plan = null;
+        if (TrialProgress.available()) {
+            TrialProgress progress = TrialProgress.of(state);
+            plan = mobs.plan(spawner.id(), progress.mobs(), block);
+            progress.mobs().retainAll(plan.nearby());
+            progress.spawned(Math.max(0, progress.spawned() - plan.leftBehind().size()));
+            if (progress.spawned() > 0) {
+                state.setNextSpawnAttempt(block.getWorld().getGameTime()
+                        + (ominous ? state.getOminousConfiguration() : state.getNormalConfiguration()).getDelay());
+            }
+        }
+        if (!state.update(true, false)) {
+            throw new IllegalStateException("The server rejected the block update");
+        }
+        if (!(block.getState() instanceof TrialSpawner live) || live.isOminous() != ominous
+                || live.getCooldownEnd() != state.getCooldownEnd() || !SpawnerItems.sameSpawner(state, live)) {
+            throw new IllegalStateException("The placed block does not match the item");
+        }
+        if (plan != null) {
+            mobs.commit(plan);
+        }
+    }
+
+    private SpawnerItems.Spawner resolve(ItemStack item) {
+        SpawnerItems.Spawner carried = SpawnerItems.read(item);
+        SpawnerBackups.Backup backup = backups.load(carried.id());
+        if (backup != null) {
             try {
-                source = stateCache.get(UUID.fromString(idStr));
-            } catch (IllegalArgumentException ex) {
-                source = null;
+                SpawnerItems.Spawner saved = SpawnerItems.read(backup.stack());
+                if (saved != null && !saved.damaged()) {
+                    return saved;
+                }
+            } catch (RuntimeException error) {
+                plugin.log().error("Could not read the backup of trial spawner " + carried.id() + "; using the item.", error);
             }
         }
-
-        if (source == null && meta instanceof BlockStateMeta blockStateMeta
-                && blockStateMeta.hasBlockState()
-                && blockStateMeta.getBlockState() instanceof TrialSpawner itemState) {
-            source = itemState;
-        }
-
-        Long storedLength = pdc.get(cooldownLengthKey, PersistentDataType.LONG);
-
-        Byte storedOminous = pdc.get(ominousKey, PersistentDataType.BYTE);
-        if (source != null && storedOminous != null) {
-            source.setOminous(storedOminous != 0);
-        }
-        final TrialSpawner src = source;
-        final long cooldownRemaining = remaining != null ? remaining : 0L;
-        final int cooldownLength = storedLength != null && storedLength > 0
-                ? (int) Math.min(storedLength, Integer.MAX_VALUE)
-                : DEFAULT_COOLDOWN_TICKS;
-        final Location loc = block.getLocation();
-        plugin.getServer().getScheduler().runTaskLater(plugin,
-                () -> restoreState(loc, src, cooldownRemaining, cooldownLength), RESTORE_DELAY_TICKS);
+        return carried;
     }
 
-    private void restoreState(Location loc, TrialSpawner stored, long cooldownRemaining, int cooldownLength) {
-        Block block = loc.getBlock();
-        if (block.getType() != Material.TRIAL_SPAWNER) {
-            return;
+    void scanLoaded() {
+        for (Player player : plugin.getServer().getOnlinePlayers()) {
+            scan(player.getInventory(), true);
+            scan(player.getEnderChest(), true);
         }
-
-        boolean preserveOminous = plugin.getConfig().getBoolean("preserve-ominous", true);
-
-        BlockData data = block.getBlockData();
-        boolean ominous;
-        if (stored != null) {
-            ominous = stored.isOminous();
-        } else if (data instanceof org.bukkit.block.data.type.TrialSpawner sd) {
-            ominous = sd.isOminous();
-        } else {
-            ominous = false;
-        }
-
-        boolean onCooldown = cooldownRemaining > 0L;
-        if (data instanceof org.bukkit.block.data.type.TrialSpawner spawnerData) {
-            if (preserveOminous && ominous) {
-                spawnerData.setOminous(true);
+        for (World world : plugin.getServer().getWorlds()) {
+            mobs.removeReturned(world.getEntities());
+            for (Chunk chunk : world.getLoadedChunks()) {
+                scan(chunk);
+                for (Entity entity : chunk.getEntities()) {
+                    scan(entity);
+                }
             }
-            if (onCooldown) {
-                spawnerData.setTrialSpawnerState(org.bukkit.block.data.type.TrialSpawner.State.COOLDOWN);
-            }
-            block.setBlockData(spawnerData, false);
         }
-
-        if (!(block.getState() instanceof TrialSpawner live)) {
-            return;
-        }
-
-        if (stored != null) {
-            copyConfiguration(stored.getNormalConfiguration(), live.getNormalConfiguration());
-            copyConfiguration(stored.getOminousConfiguration(), live.getOminousConfiguration());
-            trySet(() -> live.setRequiredPlayerRange(stored.getRequiredPlayerRange()));
-        }
-
-        final int length = cooldownLength > 0 ? cooldownLength : DEFAULT_COOLDOWN_TICKS;
-        trySet(() -> live.setCooldownLength(length));
-        if (onCooldown) {
-            final long cooldownEnd = loc.getWorld().getGameTime() + cooldownRemaining;
-            trySet(() -> live.setCooldownEnd(cooldownEnd));
-        }
-        trySet(() -> live.setNextSpawnAttempt(0));
-
-        if (preserveOminous) {
-            trySet(() -> live.setOminous(ominous));
-        }
-
-        live.update(true, false);
-        plugin.log().debug("Restored trial spawner state at " + location(loc) + "; cooldown remaining="
-                + cooldownRemaining + ", ominous=" + ominous + ".");
     }
 
-    private void copyConfiguration(TrialSpawnerConfiguration from, TrialSpawnerConfiguration to) {
-        if (from == null || to == null) {
-            return;
-        }
-        trySet(() -> to.setBaseSpawnsBeforeCooldown(from.getBaseSpawnsBeforeCooldown()));
-        trySet(() -> to.setAdditionalSpawnsBeforeCooldown(from.getAdditionalSpawnsBeforeCooldown()));
-        trySet(() -> to.setBaseSimultaneousEntities(from.getBaseSimultaneousEntities()));
-        trySet(() -> to.setAdditionalSimultaneousEntities(from.getAdditionalSimultaneousEntities()));
-        trySet(() -> to.setSpawnRange(from.getSpawnRange()));
-        trySet(() -> {
-            var rewards = from.getPossibleRewards();
-            if (rewards != null && !rewards.isEmpty()) {
-                to.setPossibleRewards(rewards);
-            }
-        });
-        trySet(() -> {
-            var spawns = from.getPotentialSpawns();
-            if (spawns != null && !spawns.isEmpty()) {
-                to.setPotentialSpawns(spawns);
-            }
-        });
-        trySet(() -> {
-            var entity = from.getSpawnedEntity();
-            if (entity != null) {
-                to.setSpawnedEntity(entity);
-            } else if (from.getSpawnedType() != null) {
-                to.setSpawnedType(from.getSpawnedType());
-            }
-        });
+    @EventHandler
+    public void onPlayerJoin(PlayerJoinEvent event) {
+        scan(event.getPlayer().getInventory(), true);
+        scan(event.getPlayer().getEnderChest(), true);
     }
 
-    private ItemStack buildSpawnerItem(TrialSpawner state, UUID id, long cooldownRemaining, int cooldownLength) {
-        ItemStack drop = new ItemStack(Material.TRIAL_SPAWNER);
-        ItemMeta meta = drop.getItemMeta();
-        if (meta == null) {
-            return drop;
-        }
-        if (meta instanceof BlockStateMeta blockStateMeta) {
-            blockStateMeta.setBlockState(state);
-        }
-        var pdc = meta.getPersistentDataContainer();
-        pdc.set(idKey, PersistentDataType.STRING, id.toString());
-        pdc.set(cooldownRemainingKey, PersistentDataType.LONG, cooldownRemaining);
-        pdc.set(cooldownLengthKey, PersistentDataType.LONG, (long) cooldownLength);
-        pdc.set(itemVersionKey, PersistentDataType.INTEGER, ITEM_FORMAT_VERSION);
-        pdc.set(ominousKey, PersistentDataType.BYTE, (byte) (state.isOminous() ? 1 : 0));
-        applyItemPresentation(meta, state);
-
-        drop.setItemMeta(meta);
-        return drop;
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInventoryOpen(InventoryOpenEvent event) {
+        scan(event.getInventory(), true);
     }
 
-    private int migrateChunk(Chunk chunk) {
-        int updated = 0;
-        for (BlockState state : chunk.getTileEntities()) {
-            if (state instanceof org.bukkit.block.Container container) {
-                updated += migrateInventory(container.getInventory());
+    @EventHandler
+    public void onChunkLoad(ChunkLoadEvent event) {
+        if (!event.isNewChunk()) {
+            scan(event.getChunk());
+        }
+    }
+
+    @EventHandler
+    public void onEntitiesLoad(EntitiesLoadEvent event) {
+        event.getEntities().forEach(this::scan);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onItemSpawn(ItemSpawnEvent event) {
+        scan(event.getEntity());
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onItemPickup(EntityPickupItemEvent event) {
+        scan(event.getItem());
+    }
+
+    private void scan(Chunk chunk) {
+        for (BlockState state : chunk.getTileEntities(block -> true, false)) {
+            if (state instanceof Container container && !(state instanceof Lootable loot && loot.hasLootTable())) {
+                scan(container instanceof Chest chest ? chest.getBlockInventory() : container.getInventory(), false);
             }
         }
-        for (Entity entity : chunk.getEntities()) {
-            updated += migrateEntity(entity);
-        }
-        return updated;
     }
 
-    private int migrateEntity(Entity entity) {
+    private void scan(Entity entity) {
         if (entity instanceof Item item) {
-            ItemStack stack = item.getItemStack();
-            if (migrateItem(stack)) {
-                item.setItemStack(stack);
-                return 1;
+            ItemStack replacement = check(item.getItemStack());
+            if (replacement != null) {
+                item.setItemStack(replacement);
             }
-            return 0;
+        } else if (entity instanceof InventoryHolder holder && !(entity instanceof Lootable loot && loot.hasLootTable())) {
+            scan(holder.getInventory(), false);
         }
-        if (entity instanceof InventoryHolder holder) {
-            return migrateInventory(holder.getInventory());
-        }
-        return 0;
     }
 
-    private int migrateInventory(Inventory inventory) {
-        int updated = 0;
+    private void scan(Inventory inventory, boolean nested) {
         for (int slot = 0; slot < inventory.getSize(); slot++) {
             ItemStack item = inventory.getItem(slot);
-            if (migrateItem(item)) {
-                inventory.setItem(slot, item);
-                updated++;
+            if (item == null || item.isEmpty()) {
+                continue;
+            }
+            if (nested) {
+                backUpContents(item, 0);
+            }
+            ItemStack replacement = check(item);
+            if (replacement != null) {
+                inventory.setItem(slot, replacement);
             }
         }
-        return updated;
     }
 
-    private boolean migrateItem(ItemStack item) {
-        if (item == null || item.getType() != Material.TRIAL_SPAWNER) {
-            return false;
+    private void backUpContents(ItemStack item, int depth) {
+        if (depth > 4 || !item.hasItemMeta()) {
+            return;
         }
-        ItemMeta meta = item.getItemMeta();
-        if (meta == null) {
-            return false;
+        Iterable<ItemStack> contents;
+        if (Tag.SHULKER_BOXES.isTagged(item.getType()) && item.getItemMeta() instanceof BlockStateMeta meta
+                && meta.hasBlockState() && meta.getBlockState() instanceof Container box) {
+            contents = box.getInventory();
+        } else if (Tag.ITEMS_BUNDLES.isTagged(item.getType()) && item.getItemMeta() instanceof BundleMeta meta) {
+            contents = meta.getItems();
+        } else {
+            return;
         }
-        var pdc = meta.getPersistentDataContainer();
-        boolean managed = pdc.has(idKey, PersistentDataType.STRING)
-                || pdc.has(cooldownRemainingKey, PersistentDataType.LONG)
-                || pdc.has(cooldownLengthKey, PersistentDataType.LONG);
-        if (!managed) {
-            return false;
-        }
-        Integer version = pdc.get(itemVersionKey, PersistentDataType.INTEGER);
-        if (version != null && version >= ITEM_FORMAT_VERSION) {
-            return false;
-        }
-
-        TrialSpawner state = null;
-        if (meta instanceof BlockStateMeta blockStateMeta && blockStateMeta.hasBlockState()
-                && blockStateMeta.getBlockState() instanceof TrialSpawner stored) {
-            state = stored;
-        }
-        applyItemPresentation(meta, state);
-        pdc.set(itemVersionKey, PersistentDataType.INTEGER, ITEM_FORMAT_VERSION);
-        item.setItemMeta(meta);
-        return true;
-    }
-
-    private void applyItemPresentation(ItemMeta meta, TrialSpawner state) {
-        boolean ominous = false;
-        if (state != null) {
-            try {
-                ominous = state.isOminous();
-            } catch (Throwable ignored) {
+        for (ItemStack content : contents) {
+            if (content != null) {
+                backUp(content);
+                backUpContents(content, depth + 1);
             }
         }
+    }
 
-        Byte storedOminous = meta.getPersistentDataContainer().get(ominousKey, PersistentDataType.BYTE);
-        if (storedOminous != null) {
-            ominous = storedOminous != 0;
+    private ItemStack check(ItemStack item) {
+        if (!SpawnerItems.isManaged(item)) {
+            return null;
         }
-        EntityType mob = state == null ? null : getSpawnedType(state, ominous);
-        String mobName = mob == null ? "Unknown" : prettify(mob.name());
-        String itemName = mob == null ? "Trial Spawner" : mobName + " Trial Spawner";
-        meta.displayName(itemText(itemName, NamedTextColor.LIGHT_PURPLE));
-        meta.lore(List.of(
-                itemField("Mob", mobName, NamedTextColor.WHITE),
-                itemField("Variant", ominous ? "Ominous" : "Standard",
-                        ominous ? NamedTextColor.LIGHT_PURPLE : NamedTextColor.WHITE)
-        ));
-    }
-
-    private static Component itemText(String value, NamedTextColor color) {
-        return Component.text(value, color).decoration(TextDecoration.ITALIC, false);
-    }
-
-    private static Component itemField(String label, String value, NamedTextColor valueColor) {
-        return itemText("• ", NamedTextColor.DARK_GRAY)
-                .append(itemText(label + ": ", NamedTextColor.GRAY))
-                .append(itemText(value, valueColor));
-    }
-
-    private EntityType getSpawnedType(TrialSpawner state, boolean ominous) {
         try {
-            TrialSpawnerConfiguration config = ominous
-                    ? state.getOminousConfiguration()
-                    : state.getNormalConfiguration();
-            if (config == null) {
-                return null;
+            backUp(item);
+            ItemStack upgraded = SpawnerItems.upgrade(item);
+            if (upgraded != null) {
+                backUp(upgraded);
             }
-            var entity = config.getSpawnedEntity();
-            if (entity != null) {
-                return entity.getEntityType();
+            if (upgraded == null && SpawnerItems.read(item).damaged()) {
+                SpawnerBackups.Backup backup = backups.load(SpawnerItems.id(item));
+                if (backup != null) {
+                    plugin.log().info("Repaired damaged trial spawner item " + backup.id() + " from its backup.");
+                    return backup.stack().asQuantity(item.getAmount());
+                }
             }
-            return config.getSpawnedType();
-        } catch (Throwable ignored) {
+            return upgraded;
+        } catch (RuntimeException error) {
+            plugin.log().warn("Could not check a trial spawner item; it was left unchanged.", error);
             return null;
         }
     }
 
-    private String prettify(String raw) {
-        String[] parts = raw.toLowerCase().split("_");
-        StringBuilder sb = new StringBuilder();
-        for (String part : parts) {
-            if (part.isEmpty()) {
-                continue;
-            }
-            if (sb.length() > 0) {
-                sb.append(' ');
-            }
-            sb.append(Character.toUpperCase(part.charAt(0))).append(part.substring(1));
+    private void backUp(ItemStack item) {
+        if (!SpawnerItems.isManaged(item)) {
+            return;
         }
-        return sb.toString();
-    }
-
-    private boolean mayMine(Player player) {
-        if (plugin.getConfig().getBoolean("require-permission", true)
-                && !player.hasPermission("mineablespawners.mine")) {
-            return false;
+        UUID id = SpawnerItems.id(item);
+        if (id == null || backups.contains(id)) {
+            return;
         }
-        if (plugin.getConfig().getBoolean("require-silk-touch", true)
-                && !hasSilkTouch(player.getInventory().getItemInMainHand())) {
-            return false;
-        }
-        return true;
-    }
-
-    private boolean hasSilkTouch(ItemStack tool) {
-        if (tool == null || tool.getType().isAir()) {
-            return false;
-        }
-        for (Enchantment enchantment : tool.getEnchantments().keySet()) {
-            if (enchantment.getKey().getKey().equals("silk_touch")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean isSafeToMine(Block block) {
-        BlockData data = block.getBlockData();
-        if (!(data instanceof org.bukkit.block.data.type.TrialSpawner spawnerData)) {
-            return false;
-        }
-
-        org.bukkit.block.data.type.TrialSpawner.State state = spawnerData.getTrialSpawnerState();
-        return state == org.bukkit.block.data.type.TrialSpawner.State.INACTIVE
-                || state == org.bukkit.block.data.type.TrialSpawner.State.COOLDOWN;
-    }
-
-    private void trySet(Runnable setter) {
-        try {
-            setter.run();
-        } catch (Throwable ignored) {
+        SpawnerItems.Spawner spawner = SpawnerItems.read(item);
+        if (!spawner.damaged()) {
+            backups.saveLater(SpawnerBackups.of(id, item, spawner, "Existing item"));
         }
     }
 
-    private String location(Location location) {
-        return location.getWorld().getName() + " " + location.getBlockX() + ","
-                + location.getBlockY() + "," + location.getBlockZ();
+    private static void tell(Player player, String message) {
+        player.sendMessage(Component.text("[Mineable Spawners] ", NamedTextColor.DARK_PURPLE)
+                .append(Component.text(message, NamedTextColor.GRAY)));
     }
 }
